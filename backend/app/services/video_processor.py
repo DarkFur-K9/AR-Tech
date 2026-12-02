@@ -74,13 +74,16 @@ def process_video(
 
         duration_sec, width_px, height_px, has_audio = _probe_video(in_path, ffmpeg_exe)
 
-        # Build video filter: optional center-crop to match photo aspect ratio, ensure even dims
+        # Build video filter: optional center-crop to match photo aspect ratio,
+        # cap max dimension to 720px so Render 512MB containers don't OOM and mobile playback is fast,
+        # and ensure even dimensions for libx264.
         vf_parts: list[str] = []
         if target_aspect_ratio and target_aspect_ratio > 0:
             ar_str = f"{target_aspect_ratio:.6f}"
             vf_parts.append(
                 f"crop='min(iw,ih*{ar_str})':'min(ih,iw/{ar_str})'"
             )
+        vf_parts.append("scale='min(720,iw)':-2")
         vf_parts.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
         vf_filter = ",".join(vf_parts)
 
@@ -98,9 +101,11 @@ def process_video(
             "-pix_fmt",
             "yuv420p",
             "-preset",
-            "fast",
+            "ultrafast",
+            "-threads",
+            "1",
             "-crf",
-            "23",
+            "24",
             "-movflags",
             "+faststart",
         ]
