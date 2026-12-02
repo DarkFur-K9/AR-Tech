@@ -1,0 +1,25 @@
+# Environment files (never commit real secrets)
+.env
+.env.local
+.env.*.local
+frontend/.env
+backend/.env
+
+# Dependencies
+node_modules/
+frontend/node_modules/
+compiler/node_modules/
+backend/.venv/
+backend/__pycache__/
+*.pyc
+
+# Build outputs
+frontend/dist/
+dist/
+build/
+
+# Local certs & media scratch
+*.pem
+*.key
+*.crt
+backend/tmp/

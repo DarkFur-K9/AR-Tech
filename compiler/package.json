@@ -1,0 +1,12 @@
+{
+  "name": "ar-photo-frame-compiler",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Server-side MindAR .mind target catalogue compiler worker",
+  "type": "module",
+  "dependencies": {
+    "jpeg-js": "^0.4.4",
+    "mind-ar": "^1.2.5",
+    "pngjs": "^7.0.0"
+  }
+}
