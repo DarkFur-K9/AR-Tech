@@ -6,25 +6,31 @@ import type { CatalogueTarget } from '../../services/apiClient';
 export type TrackingState = 'initializing' | 'scanning' | 'tracking' | 'lost' | 'error';
 
 export interface ARScannerHandle {
-  replay: () => void;
   stop: () => void;
-  setMuted: (muted: boolean) => void;
 }
 
 interface ARScannerCanvasProps {
   mindFileUrl: string;
   targets: CatalogueTarget[];
   resolveVideoUrl: (targetCode: string) => Promise<string>;
-  initialMuted?: boolean;
   onStateChange: (state: TrackingState, errorMessage?: string) => void;
-  onBufferingChange?: (buffering: boolean) => void;
 }
 
-const LOST_DEBOUNCE_MS = 300;
+const FADE_IN_MS = 500;
+const FADE_OUT_MS = 500;
+const AUDIO_FADE_MS = 400;
+const LOST_DEBOUNCE_MS = 180;
+
+interface TargetVisual {
+  plane: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+  currentOpacity: number;
+  targetOpacity: number;
+}
 
 export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>(
   function ARScannerCanvas(
-    { mindFileUrl, targets, resolveVideoUrl, initialMuted = false, onStateChange, onBufferingChange },
+    { mindFileUrl, targets, resolveVideoUrl, onStateChange },
     ref
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
@@ -32,14 +38,10 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
     const mindarRef = useRef<MindARThree | null>(null);
     const lostTimerRef = useRef<number | null>(null);
     const activeTargetRef = useRef<string | null>(null);
+    const loadedTargetRef = useRef<string | null>(null);
+    const autoplayMutedFallbackRef = useRef<boolean>(false);
 
     useImperativeHandle(ref, () => ({
-      replay: () => {
-        const video = videoRef.current;
-        if (!video) return;
-        video.currentTime = 0;
-        void video.play().catch(() => undefined);
-      },
       stop: () => {
         if (lostTimerRef.current !== null) {
           window.clearTimeout(lostTimerRef.current);
@@ -56,11 +58,6 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
           // Ignore teardown errors
         }
       },
-      setMuted: (muted: boolean) => {
-        if (videoRef.current) {
-          videoRef.current.muted = muted;
-        }
-      },
     }));
 
     useEffect(() => {
@@ -69,7 +66,7 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
 
       let isDisposed = false;
       let mindarThree: MindARThree | null = null;
-      const planesByCode = new Map<string, THREE.Mesh>();
+      const visualsByCode = new Map<string, TargetVisual>();
 
       const video = document.createElement('video');
       video.crossOrigin = 'anonymous';
@@ -77,9 +74,19 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
       video.setAttribute('playsinline', '');
       video.setAttribute('webkit-playsinline', '');
       video.preload = 'auto';
-      video.muted = initialMuted;
+      video.muted = false;
+      video.volume = 0;
       video.loop = true;
       videoRef.current = video;
+
+      // If browser blocked unmuted autoplay on initial recognition, unlock audio on first user tap anywhere
+      const unlockAudioOnTap = () => {
+        if (autoplayMutedFallbackRef.current && videoRef.current) {
+          videoRef.current.muted = false;
+          autoplayMutedFallbackRef.current = false;
+        }
+      };
+      window.addEventListener('pointerdown', unlockAudioOnTap, { passive: true });
 
       const startAR = async () => {
         try {
@@ -104,17 +111,26 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
           texture.minFilter = THREE.LinearFilter;
           texture.magFilter = THREE.LinearFilter;
 
-          const sharedMaterial = new THREE.MeshBasicMaterial({
-            map: texture,
-            side: THREE.FrontSide,
-          });
-
           for (const target of targets) {
             const safeAspect = target.aspectRatio > 0 ? target.aspectRatio : 4 / 3;
             const geometry = new THREE.PlaneGeometry(1, 1 / safeAspect);
-            const plane = new THREE.Mesh(geometry, sharedMaterial);
+            const material = new THREE.MeshBasicMaterial({
+              map: texture,
+              side: THREE.FrontSide,
+              transparent: true,
+              opacity: 0,
+              depthWrite: false,
+            });
+            const plane = new THREE.Mesh(geometry, material);
             plane.visible = false;
-            planesByCode.set(target.targetCode, plane);
+
+            const visual: TargetVisual = {
+              plane,
+              material,
+              currentOpacity: 0,
+              targetOpacity: 0,
+            };
+            visualsByCode.set(target.targetCode, visual);
 
             const anchor = mindarThree.addAnchor(target.targetIndex);
             anchor.group.add(plane);
@@ -127,19 +143,31 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
               }
 
               const prevCode = activeTargetRef.current;
-              const isSwitching = prevCode !== target.targetCode;
-              if (isSwitching) {
-                if (prevCode) {
-                  const prevPlane = planesByCode.get(prevCode);
-                  if (prevPlane) prevPlane.visible = false;
+              if (prevCode && prevCode !== target.targetCode) {
+                const prevVisual = visualsByCode.get(prevCode);
+                if (prevVisual) {
+                  prevVisual.targetOpacity = 0;
+                  prevVisual.currentOpacity = 0;
+                  prevVisual.material.opacity = 0;
+                  prevVisual.plane.visible = false;
                 }
                 video.pause();
-                activeTargetRef.current = target.targetCode;
               }
 
-              plane.visible = true;
+              activeTargetRef.current = target.targetCode;
+              visual.plane.visible = true;
+              visual.targetOpacity = 1;
               onStateChange('tracking');
-              onBufferingChange?.(true);
+
+              // Re-recognition of the same target resumes smoothly without reloading video.src
+              if (loadedTargetRef.current === target.targetCode && video.src) {
+                void video.play().catch(() => {
+                  autoplayMutedFallbackRef.current = true;
+                  video.muted = true;
+                  void video.play().catch(() => undefined);
+                });
+                return;
+              }
 
               void resolveVideoUrl(target.targetCode)
                 .then((url) => {
@@ -148,7 +176,9 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
                     video.src = url;
                     video.load();
                   }
+                  loadedTargetRef.current = target.targetCode;
                   return video.play().catch(() => {
+                    autoplayMutedFallbackRef.current = true;
                     video.muted = true;
                     return video.play().catch(() => undefined);
                   });
@@ -159,9 +189,6 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
                     'error',
                     err instanceof Error ? err.message : 'Failed to load associated video.'
                   );
-                })
-                .finally(() => {
-                  if (!isDisposed) onBufferingChange?.(false);
                 });
             };
 
@@ -172,8 +199,7 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
               }
               lostTimerRef.current = window.setTimeout(() => {
                 if (isDisposed || activeTargetRef.current !== target.targetCode) return;
-                video.pause();
-                plane.visible = false;
+                visual.targetOpacity = 0;
                 onStateChange('lost');
               }, LOST_DEBOUNCE_MS);
             };
@@ -187,7 +213,51 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
 
           onStateChange('scanning');
 
+          let lastTime = performance.now();
           renderer.setAnimationLoop(() => {
+            const now = performance.now();
+            const dt = Math.min(100, now - lastTime);
+            lastTime = now;
+
+            // Smooth 500ms visual fade-in/fade-out and 400ms audio fade
+            const activeCode = activeTargetRef.current;
+            for (const [code, v] of visualsByCode.entries()) {
+              if (v.currentOpacity !== v.targetOpacity) {
+                const duration = v.targetOpacity > v.currentOpacity ? FADE_IN_MS : FADE_OUT_MS;
+                const step = dt / duration;
+                if (v.targetOpacity > v.currentOpacity) {
+                  v.currentOpacity = Math.min(1, v.currentOpacity + step);
+                } else {
+                  v.currentOpacity = Math.max(0, v.currentOpacity - step);
+                }
+                v.material.opacity = v.currentOpacity;
+
+                if (v.currentOpacity <= 0.001 && v.targetOpacity === 0) {
+                  v.plane.visible = false;
+                  if (code === activeCode && !video.paused) {
+                    video.pause();
+                  }
+                }
+              }
+            }
+
+            if (activeCode) {
+              const activeVisual = visualsByCode.get(activeCode);
+              if (activeVisual) {
+                const targetVol = activeVisual.targetOpacity > 0 ? 1 : 0;
+                const audioStep = dt / AUDIO_FADE_MS;
+                try {
+                  if (targetVol > video.volume) {
+                    video.volume = Math.min(1, video.volume + audioStep);
+                  } else if (targetVol < video.volume) {
+                    video.volume = Math.max(0, video.volume - audioStep);
+                  }
+                } catch {
+                  // Ignore on platforms where volume is read-only (e.g. iOS Safari)
+                }
+              }
+            }
+
             renderer.render(scene, camera);
           });
         } catch (err) {
@@ -204,7 +274,9 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
 
       return () => {
         isDisposed = true;
+        window.removeEventListener('pointerdown', unlockAudioOnTap);
         activeTargetRef.current = null;
+        loadedTargetRef.current = null;
         if (lostTimerRef.current !== null) {
           window.clearTimeout(lostTimerRef.current);
           lostTimerRef.current = null;
@@ -223,7 +295,7 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
         }
         mindarRef.current = null;
       };
-    }, [mindFileUrl, targets, resolveVideoUrl, initialMuted, onStateChange, onBufferingChange]);
+    }, [mindFileUrl, targets, resolveVideoUrl, onStateChange]);
 
     return (
       <div

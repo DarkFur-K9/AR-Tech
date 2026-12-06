@@ -5,7 +5,7 @@ import QRCode from 'qrcode';
 export function QrPage() {
   const defaultUrl =
     (import.meta.env.VITE_PUBLIC_SCAN_URL as string | undefined) ||
-    `${window.location.origin}/scan`;
+    `${window.location.origin}/`;
 
   const [scanUrl, setScanUrl] = useState(defaultUrl);
   const [dataUrl, setDataUrl] = useState<string>('');
