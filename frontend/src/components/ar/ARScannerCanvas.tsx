@@ -22,10 +22,45 @@ const AUDIO_FADE_MS = 400;
 const LOST_DEBOUNCE_MS = 180;
 
 interface TargetVisual {
+  targetIndex: number;
+  aspectRatio: number;
+  poseGroup: THREE.Group;
   plane: THREE.Mesh;
   material: THREE.MeshBasicMaterial;
   currentOpacity: number;
   targetOpacity: number;
+  hasValidPose: boolean;
+}
+
+/**
+ * Adjusts VideoTexture UV repeat/offset so the video fills the target plane
+ * without stretching or distortion (object-fit: cover).
+ */
+function applyCoverUV(
+  texture: THREE.VideoTexture,
+  videoWidth: number,
+  videoHeight: number,
+  targetAspectRatio: number
+) {
+  if (!videoWidth || !videoHeight || !targetAspectRatio) return;
+  const videoAspect = videoWidth / videoHeight;
+  if (Math.abs(videoAspect - targetAspectRatio) < 0.002) {
+    texture.repeat.set(1, 1);
+    texture.offset.set(0, 0);
+    return;
+  }
+
+  if (videoAspect > targetAspectRatio) {
+    // Video is wider than photo: crop left/right equally
+    const repeatX = targetAspectRatio / videoAspect;
+    texture.repeat.set(repeatX, 1);
+    texture.offset.set((1 - repeatX) / 2, 0);
+  } else {
+    // Video is taller than photo: crop top/bottom equally
+    const repeatY = videoAspect / targetAspectRatio;
+    texture.repeat.set(1, repeatY);
+    texture.offset.set(0, (1 - repeatY) / 2);
+  }
 }
 
 export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>(
@@ -79,7 +114,6 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
       video.loop = true;
       videoRef.current = video;
 
-      // If browser blocked unmuted autoplay on initial recognition, unlock audio on first user tap anywhere
       const unlockAudioOnTap = () => {
         if (autoplayMutedFallbackRef.current && videoRef.current) {
           videoRef.current.muted = false;
@@ -98,8 +132,11 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
             uiLoading: 'no',
             uiScanning: 'no',
             uiError: 'no',
-            filterMinCF: 0.0001,
-            filterBeta: 0.001,
+            // Responsive OneEuroFilter settings for tight corner lock during phone movement
+            filterMinCF: 0.001,
+            filterBeta: 0.015,
+            warmupTolerance: 2,
+            missTolerance: 4,
           });
           mindarRef.current = mindarThree;
 
@@ -110,6 +147,17 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
           texture.encoding = THREE.sRGBEncoding;
           texture.minFilter = THREE.LinearFilter;
           texture.magFilter = THREE.LinearFilter;
+          texture.wrapS = THREE.ClampToEdgeWrapping;
+          texture.wrapT = THREE.ClampToEdgeWrapping;
+
+          const syncActiveVideoUV = () => {
+            const code = activeTargetRef.current;
+            if (!code) return;
+            const v = visualsByCode.get(code);
+            if (!v) return;
+            applyCoverUV(texture, video.videoWidth, video.videoHeight, v.aspectRatio);
+          };
+          video.addEventListener('loadedmetadata', syncActiveVideoUV);
 
           for (const target of targets) {
             const safeAspect = target.aspectRatio > 0 ? target.aspectRatio : 4 / 3;
@@ -122,18 +170,28 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
               depthWrite: false,
             });
             const plane = new THREE.Mesh(geometry, material);
-            plane.visible = false;
+
+            // Scene-level poseGroup preserves the exact last perspective matrix during fade-out
+            // (MindAR hides anchor.group immediately on tracking loss)
+            const poseGroup = new THREE.Group();
+            poseGroup.matrixAutoUpdate = false;
+            poseGroup.visible = false;
+            poseGroup.add(plane);
+            scene.add(poseGroup);
 
             const visual: TargetVisual = {
+              targetIndex: target.targetIndex,
+              aspectRatio: safeAspect,
+              poseGroup,
               plane,
               material,
               currentOpacity: 0,
               targetOpacity: 0,
+              hasValidPose: false,
             };
             visualsByCode.set(target.targetCode, visual);
 
             const anchor = mindarThree.addAnchor(target.targetIndex);
-            anchor.group.add(plane);
 
             anchor.onTargetFound = () => {
               if (isDisposed) return;
@@ -149,18 +207,18 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
                   prevVisual.targetOpacity = 0;
                   prevVisual.currentOpacity = 0;
                   prevVisual.material.opacity = 0;
-                  prevVisual.plane.visible = false;
+                  prevVisual.poseGroup.visible = false;
                 }
                 video.pause();
               }
 
               activeTargetRef.current = target.targetCode;
-              visual.plane.visible = true;
+              visual.poseGroup.visible = true;
               visual.targetOpacity = 1;
               onStateChange('tracking');
 
-              // Re-recognition of the same target resumes smoothly without reloading video.src
               if (loadedTargetRef.current === target.targetCode && video.src) {
+                syncActiveVideoUV();
                 void video.play().catch(() => {
                   autoplayMutedFallbackRef.current = true;
                   video.muted = true;
@@ -177,6 +235,7 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
                     video.load();
                   }
                   loadedTargetRef.current = target.targetCode;
+                  syncActiveVideoUV();
                   return video.play().catch(() => {
                     autoplayMutedFallbackRef.current = true;
                     video.muted = true;
@@ -203,12 +262,40 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
                 onStateChange('lost');
               }, LOST_DEBOUNCE_MS);
             };
+
+            // Copy live anchor world matrix whenever MindAR updates it
+            (anchor as unknown as { onTargetUpdate?: () => void }).onTargetUpdate = () => {
+              if (anchor.group.visible) {
+                visual.poseGroup.matrix.copy(anchor.group.matrix);
+                visual.poseGroup.matrixWorldNeedsUpdate = true;
+                visual.hasValidPose = true;
+              }
+            };
           }
 
           await mindarThree.start();
           if (isDisposed) {
             mindarThree.stop();
             return;
+          }
+
+          // Match each plane's exact height/width to the compiled .mind target dimensions
+          const internalMindar = mindarThree as unknown as {
+            controller?: { dimensions?: Array<[number, number]> };
+          };
+          const dims = internalMindar.controller?.dimensions;
+          if (dims) {
+            for (const v of visualsByCode.values()) {
+              const pair = dims[v.targetIndex];
+              if (pair && pair[0] > 0 && pair[1] > 0) {
+                const exactAspect = pair[0] / pair[1];
+                if (Math.abs(exactAspect - v.aspectRatio) > 0.001) {
+                  v.aspectRatio = exactAspect;
+                  v.plane.geometry.dispose();
+                  v.plane.geometry = new THREE.PlaneGeometry(1, 1 / exactAspect);
+                }
+              }
+            }
           }
 
           onStateChange('scanning');
@@ -219,7 +306,6 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
             const dt = Math.min(100, now - lastTime);
             lastTime = now;
 
-            // Smooth 500ms visual fade-in/fade-out and 400ms audio fade
             const activeCode = activeTargetRef.current;
             for (const [code, v] of visualsByCode.entries()) {
               if (v.currentOpacity !== v.targetOpacity) {
@@ -233,7 +319,7 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
                 v.material.opacity = v.currentOpacity;
 
                 if (v.currentOpacity <= 0.001 && v.targetOpacity === 0) {
-                  v.plane.visible = false;
+                  v.poseGroup.visible = false;
                   if (code === activeCode && !video.paused) {
                     video.pause();
                   }
@@ -253,7 +339,7 @@ export const ARScannerCanvas = forwardRef<ARScannerHandle, ARScannerCanvasProps>
                     video.volume = Math.max(0, video.volume - audioStep);
                   }
                 } catch {
-                  // Ignore on platforms where volume is read-only (e.g. iOS Safari)
+                  // Ignore on platforms where volume is read-only
                 }
               }
             }
